@@ -1,6 +1,6 @@
 [package]
 name = "nuvemtg"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 
 [dependencies]
@@ -8,10 +8,11 @@ grammers-client = "0.12"
 grammers-session = { version = "0.12", default-features = false }
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 rfd = "0.18"
-tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "sync", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "sync", "macros", "time"] }
 serde_json = "1"
 jiff = "0.2"
 fs2 = "0.4"
+sha2 = "0.11"
 
 [profile.release]
 opt-level = 3

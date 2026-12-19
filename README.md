@@ -13,12 +13,16 @@ NuvemTG sends files to your Telegram **Saved Messages** and brings them back whe
 ## Features
 
 - Upload any file, of any size (split automatically into 1.9 GB parts)
+- Upload whole folders, or drag files and folders onto the window
 - Download and rebuild the original file with one click
+- Integrity check: each part gets a SHA-256 fingerprint on upload, checked again on download
+- Tries again by itself when the connection drops, instead of starting over
 - Optional "Delete from PC after upload", applied only after Telegram confirms the exact file size
 - Dashboard with space stored, space freed and file types
 - Search, filter by type and sort
 - Progress bar with speed and time left, and a Cancel button
 - Login with phone number, code and two-step password
+- English and Portuguese (switch at the bottom of the side menu)
 - Your login is saved only on your computer. There is no server in the middle
 
 ## Download

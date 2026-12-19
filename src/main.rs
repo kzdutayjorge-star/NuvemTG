@@ -5,6 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backend;
+mod lang;
 mod session;
 
 use std::path::PathBuf;
@@ -14,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use backend::{Cmd, Entry, Ev, Shared};
+use lang::{pt, set_pt, t};
 use eframe::egui::{
     self, vec2, Align, Align2, Button, Color32, ComboBox, CornerRadius, FontId, Frame, Key, Layout, Margin, RichText,
     ScrollArea, Sense, Stroke, TextEdit, Ui,
@@ -101,7 +103,7 @@ fn fmt_size(n: u64) -> String {
 
 fn fmt_date(secs: i64) -> String {
     jiff::Timestamp::from_second(secs)
-        .map(|t| t.to_zoned(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M").to_string())
+        .map(|t| t.to_zoned(jiff::tz::TimeZone::system()).strftime(if pt() { "%d/%m/%Y %H:%M" } else { "%Y-%m-%d %H:%M" }).to_string())
         .unwrap_or_default()
 }
 
@@ -132,7 +134,7 @@ fn disk() -> Option<(u64, u64)> {
 fn confirm(text: &str) -> bool {
     rfd::MessageDialog::new()
         .set_title(APP_NAME)
-        .set_description(text)
+        .set_description(t(text))
         .set_buttons(rfd::MessageButtons::YesNo)
         .set_level(rfd::MessageLevel::Warning)
         .show()
@@ -140,7 +142,7 @@ fn confirm(text: &str) -> bool {
 }
 
 fn alert(text: &str, level: rfd::MessageLevel) {
-    rfd::MessageDialog::new().set_title(APP_NAME).set_description(text).set_level(level).show();
+    rfd::MessageDialog::new().set_title(APP_NAME).set_description(t(text)).set_level(level).show();
 }
 
 // ---- visual pieces ----
@@ -149,7 +151,7 @@ fn card() -> Frame {
 }
 
 fn primary(ui: &mut Ui, text: &str, size: egui::Vec2, enabled: bool) -> bool {
-    let b = Button::new(RichText::new(text).color(Color32::WHITE).size(14.0).strong())
+    let b = Button::new(RichText::new(t(text)).color(Color32::WHITE).size(14.0).strong())
         .fill(ACCENT)
         .corner_radius(10)
         .min_size(size);
@@ -157,14 +159,14 @@ fn primary(ui: &mut Ui, text: &str, size: egui::Vec2, enabled: bool) -> bool {
 }
 
 fn ghost(ui: &mut Ui, text: &str, size: egui::Vec2) -> bool {
-    let b = Button::new(RichText::new(text).color(TEXT).size(13.0)).fill(CARD_2).corner_radius(10).min_size(size);
+    let b = Button::new(RichText::new(t(text)).color(TEXT).size(13.0)).fill(CARD_2).corner_radius(10).min_size(size);
     ui.add(b).clicked()
 }
 
 fn field(ui: &mut Ui, value: &mut String, hint: &str, width: f32, password: bool) -> egui::Response {
     ui.add(
         TextEdit::singleline(value)
-            .hint_text(RichText::new(hint).color(MUTED))
+            .hint_text(RichText::new(t(hint)).color(MUTED))
             .password(password)
             .desired_width(width)
             .margin(Margin::symmetric(12, 11))
@@ -179,6 +181,12 @@ fn bar(ui: &mut Ui, frac: f32, color: Color32, height: f32) {
     let mut fill = rect;
     fill.set_width((rect.width() * frac.clamp(0.0, 1.0)).max(height));
     ui.painter().rect_filled(fill, r, color);
+}
+
+/// Small text button that switches between English and Portuguese.
+fn lang_button(ui: &mut Ui) -> bool {
+    let text = if pt() { "English" } else { "Português" };
+    ui.add(Button::new(RichText::new(text).size(12.0).color(MUTED)).frame(false)).clicked()
 }
 
 /// Pixel art cloud, same as the app icon.
@@ -223,11 +231,43 @@ fn logo(ui: &mut Ui, size: f32) {
 }
 
 fn label(ui: &mut Ui, text: impl Into<String>, size: f32, color: Color32, strong: bool) {
-    let mut t = RichText::new(text).size(size).color(color);
+    let text: String = text.into();
+    let mut rich = RichText::new(t(&text)).size(size).color(color);
     if strong {
-        t = t.strong();
+        rich = rich.strong();
     }
-    ui.label(t);
+    ui.label(rich);
+}
+
+/// Turns what the user picked or dropped into (file, name in the cloud) pairs.
+/// Folders are opened and every file inside is added as "Folder/sub/file.ext".
+/// The second list has the folders, deepest first, to remove if they end up empty.
+fn expand(picked: &[PathBuf]) -> (Vec<(PathBuf, String)>, Vec<PathBuf>) {
+    fn walk(dir: &std::path::Path, prefix: &str, items: &mut Vec<(PathBuf, String)>, dirs: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut list: Vec<_> = rd.flatten().collect();
+        list.sort_by_key(|e| e.file_name());
+        for e in list {
+            let Ok(kind) = e.file_type() else { continue };
+            let name = format!("{prefix}/{}", e.file_name().to_string_lossy());
+            if kind.is_dir() {
+                walk(&e.path(), &name, items, dirs);
+            } else if kind.is_file() {
+                items.push((e.path(), name));
+            }
+        }
+        dirs.push(dir.to_path_buf());
+    }
+    let (mut items, mut dirs) = (Vec::new(), Vec::new());
+    for p in picked {
+        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+        if p.is_dir() {
+            walk(p, &name, &mut items, &mut dirs);
+        } else if p.is_file() {
+            items.push((p.clone(), name));
+        }
+    }
+    (items, dirs)
 }
 
 // ---- state ----
@@ -254,6 +294,8 @@ enum Screen {
 enum Action {
     Go(Page),
     Pick,
+    PickFolder,
+    Lang,
     Refresh,
     Cancel,
     Logout,
@@ -311,6 +353,7 @@ impl App {
         backend::spawn(cmd_rx, ev_tx, shared.clone(), cc.egui_ctx.clone());
 
         let cfg = load_config();
+        set_pt(cfg["lang"].as_str() == Some("pt"));
         let mut app = Self {
             tx,
             rx,
@@ -336,6 +379,9 @@ impl App {
             speed: 0.0,
         };
         if let Ok(demo) = std::env::var("NUVEMTG_DEMO") {
+            if std::env::var("NUVEMTG_DEMO_LANG").as_deref() == Ok("pt") {
+                set_pt(true);
+            }
             app.demo(&demo);
             return app;
         }
@@ -363,6 +409,7 @@ impl App {
             size,
             total,
             parts: Default::default(),
+            hashes: Default::default(),
             date: now - i * 7 * 3600,
             complete,
         };
@@ -467,7 +514,7 @@ impl App {
                 }
                 Ev::ListFailed(e) => {
                     self.loaded = true;
-                    self.list_error = format!("Could not load your files: {e}");
+                    self.list_error = format!("{} {e}", if pt() { "Não foi possível carregar:" } else { "Could not load your files:" });
                 }
                 Ev::UploadDone { skipped, freed } => {
                     self.end_transfer();
@@ -475,14 +522,21 @@ impl App {
                     self.send(Cmd::List);
                     if !skipped.is_empty() {
                         alert(
-                            &format!("Empty files were skipped:\n{}", skipped.join("\n")),
+                            &format!(
+                                "{}\n{}",
+                                if pt() { "Arquivos vazios foram ignorados:" } else { "Empty files were skipped:" },
+                                skipped.join("\n")
+                            ),
                             rfd::MessageLevel::Info,
                         );
                     }
                 }
                 Ev::DownloadDone(dest) => {
                     self.end_transfer();
-                    alert(&format!("File saved to:\n{}", dest.display()), rfd::MessageLevel::Info);
+                    alert(
+                        &format!("{}\n{}", if pt() { "Arquivo salvo em:" } else { "File saved to:" }, dest.display()),
+                        rfd::MessageLevel::Info,
+                    );
                 }
                 Ev::TransferFailed { error, freed } => {
                     self.end_transfer();
@@ -582,12 +636,16 @@ impl App {
             }
             if app.step != Step::Phone {
                 ui.add_space(8.0);
-                if ui.add(Button::new(RichText::new("Use another number").size(12.0).color(MUTED)).frame(false)).clicked() {
+                if ui.add(Button::new(RichText::new(t("Use another number")).size(12.0).color(MUTED)).frame(false)).clicked() {
                     app.enter_login("");
                 }
             }
             ui.add_space(14.0);
             label(ui, "Your login is saved only on this computer.", 11.0, MUTED, false);
+            ui.add_space(6.0);
+            if lang_button(ui) {
+                app.toggle_lang();
+            }
         });
     }
 
@@ -602,7 +660,7 @@ impl App {
         ui.add_space(24.0);
         for (page, text) in [(Page::Dashboard, "Dashboard"), (Page::Files, "My files")] {
             let active = self.page == page;
-            let b = Button::new(RichText::new(format!("  {text}")).size(14.0).strong().color(if active {
+            let b = Button::new(RichText::new(format!("  {}", t(text))).size(14.0).strong().color(if active {
                 Color32::WHITE
             } else {
                 MUTED
@@ -617,7 +675,10 @@ impl App {
             ui.add_space(4.0);
         }
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            ui.add_space(4.0);
+            if lang_button(ui) {
+                actions.push(Action::Lang);
+            }
+            ui.add_space(6.0);
             if ghost(ui, "Sign out", vec2(ui.available_width(), 36.0)) {
                 actions.push(Action::Logout);
             }
@@ -638,8 +699,12 @@ impl App {
                 label(ui, subtitle, 13.0, MUTED, false);
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if primary(ui, "+  Upload files", vec2(160.0, 42.0), !self.busy) {
+                if primary(ui, "+  Upload files", vec2(150.0, 42.0), !self.busy) {
                     actions.push(Action::Pick);
+                }
+                ui.add_space(4.0);
+                if ghost(ui, "+  Folder", vec2(92.0, 42.0)) {
+                    actions.push(Action::PickFolder);
                 }
                 ui.add_space(4.0);
                 if ghost(ui, "Refresh", vec2(92.0, 42.0)) {
@@ -648,7 +713,7 @@ impl App {
                 ui.add_space(8.0);
                 ui.checkbox(
                     &mut self.delete_after,
-                    RichText::new("Delete from PC after upload").size(13.0).color(MUTED),
+                    RichText::new(t("Delete from PC after upload")).size(13.0).color(MUTED),
                 );
             });
         });
@@ -677,7 +742,7 @@ impl App {
         }
         let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
         let mut info = if total > 0 {
-            format!("{} of {}  ·  {:.0}%", fmt_size(done), fmt_size(total), frac * 100.0)
+            format!("{} {} {}  ·  {:.0}%", fmt_size(done), if pt() { "de" } else { "of" }, fmt_size(total), frac * 100.0)
         } else {
             String::new()
         };
@@ -685,7 +750,12 @@ impl App {
             info += &format!("  ·  {}/s", fmt_size(self.speed as u64));
             if total > done {
                 let left = ((total - done) as f64 / self.speed) as u64;
-                info += &if left >= 60 { format!("  ·  {} min left", left / 60) } else { format!("  ·  {left} s left") };
+                info += &match (left >= 60, pt()) {
+                    (true, false) => format!("  ·  {} min left", left / 60),
+                    (true, true) => format!("  ·  faltam {} min", left / 60),
+                    (false, false) => format!("  ·  {left} s left"),
+                    (false, true) => format!("  ·  faltam {left} s"),
+                };
             }
         }
         card().show(ui, |ui| {
@@ -742,15 +812,21 @@ impl App {
                     ui.vertical(|ui| {
                         ui.add_space(2.0);
                         label(ui, shorten(&f.name, 46), 14.0, TEXT, true);
-                        let parts = if f.total == 1 { "1 part".to_string() } else { format!("{} parts", f.total) };
+                        let word = match (f.total == 1, pt()) {
+                            (true, false) => "part",
+                            (true, true) => "parte",
+                            (false, false) => "parts",
+                            (false, true) => "partes",
+                        };
+                        let parts = format!("{} {word}", f.total);
                         let mut info = format!("{}   ·   {}   ·   {}", fmt_size(f.size), parts, fmt_date(f.date));
                         if !f.complete {
-                            info += "   ·   incomplete";
+                            info += if pt() { "   ·   incompleto" } else { "   ·   incomplete" };
                         }
                         label(ui, info, 12.0, if f.complete { MUTED } else { DANGER }, false);
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let del = Button::new(RichText::new("Delete").size(13.0).color(DANGER))
+                        let del = Button::new(RichText::new(t("Delete")).size(13.0).color(DANGER))
                             .fill(Color32::TRANSPARENT)
                             .stroke(Stroke::new(1.0, LINE))
                             .corner_radius(10)
@@ -758,7 +834,7 @@ impl App {
                         if ui.add(del).clicked() {
                             actions.push(Action::Delete(f.clone()));
                         }
-                        let down = Button::new(RichText::new("Download").size(13.0).color(Color32::WHITE))
+                        let down = Button::new(RichText::new(t("Download")).size(13.0).color(Color32::WHITE))
                             .fill(ACCENT)
                             .corner_radius(10)
                             .min_size(vec2(76.0, 32.0));
@@ -772,11 +848,11 @@ impl App {
 
     fn empty_text(&self) -> String {
         if !self.loaded {
-            "Loading your files...".into()
+            t("Loading your files...").into()
         } else if !self.list_error.is_empty() {
             self.list_error.clone()
         } else {
-            "No files yet. Click Upload files to get started.".into()
+            t("No files yet. Click Upload files or drop files here to get started.").into()
         }
     }
 
@@ -810,12 +886,14 @@ impl App {
                 match d {
                     Some((free, total)) if total > 0 => {
                         let frac = (total - free) as f32 / total as f32;
-                        label(ui, format!("{} free of {}", fmt_size(free), fmt_size(total)), 20.0, TEXT, true);
+                        label(ui, format!("{} {} {}", fmt_size(free), if pt() { "livres de" } else { "free of" }, fmt_size(total)), 20.0, TEXT, true);
                         ui.add_space(10.0);
                         bar(ui, frac, if frac > 0.9 { DANGER } else { ACCENT }, 10.0);
                         ui.add_space(8.0);
-                        let extra = if frac > 0.9 { "  ·  disk almost full" } else { "" };
-                        label(ui, format!("{:.0}% used{extra}", frac * 100.0), 12.0, MUTED, false);
+                        let full = if pt() { "  ·  disco quase cheio" } else { "  ·  disk almost full" };
+                        let extra = if frac > 0.9 { full } else { "" };
+                        let used = if pt() { "em uso" } else { "used" };
+                        label(ui, format!("{:.0}% {used}{extra}", frac * 100.0), 12.0, MUTED, false);
                     }
                     _ => label(ui, "Could not read the disk.", 13.0, MUTED, false),
                 }
@@ -850,7 +928,7 @@ impl App {
             ui.horizontal(|ui| {
                 label(ui, "Recently uploaded", 15.0, TEXT, true);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(Button::new(RichText::new("View all").size(13.0).strong().color(ACCENT)).frame(false)).clicked() {
+                    if ui.add(Button::new(RichText::new(t("View all")).size(13.0).strong().color(ACCENT)).frame(false)).clicked() {
                         actions.push(Action::Go(Page::Files));
                     }
                 });
@@ -875,15 +953,15 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().interact_size.y = 40.0;
                 ui.spacing_mut().button_padding = vec2(12.0, 6.0);
-                ComboBox::from_id_salt("ordem").width(150.0).selected_text(SORTS[self.sort]).show_ui(ui, |ui| {
+                ComboBox::from_id_salt("ordem").width(150.0).selected_text(t(SORTS[self.sort])).show_ui(ui, |ui| {
                     for (i, s) in SORTS.iter().enumerate() {
-                        ui.selectable_value(&mut self.sort, i, *s);
+                        ui.selectable_value(&mut self.sort, i, t(s));
                     }
                 });
-                ComboBox::from_id_salt("tipo").width(140.0).selected_text(self.kind.clone()).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.kind, ALL_TYPES.to_string(), ALL_TYPES);
+                ComboBox::from_id_salt("tipo").width(140.0).selected_text(t(&self.kind)).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.kind, ALL_TYPES.to_string(), t(ALL_TYPES));
                     for (name, _, _) in CATEGORIES {
-                        ui.selectable_value(&mut self.kind, name.to_string(), name);
+                        ui.selectable_value(&mut self.kind, name.to_string(), t(name));
                     }
                 });
                 let w = ui.available_width();
@@ -903,12 +981,13 @@ impl App {
         }
         let total = self.files.len();
         ui.add_space(8.0);
-        let count = if shown.len() != total {
-            format!("{} of {total} files", shown.len())
-        } else if total == 1 {
-            "1 file".to_string()
-        } else {
-            format!("{total} files")
+        let count = match (shown.len() != total, total == 1, pt()) {
+            (true, _, false) => format!("{} of {total} files", shown.len()),
+            (true, _, true) => format!("{} de {total} arquivos", shown.len()),
+            (false, true, false) => "1 file".to_string(),
+            (false, true, true) => "1 arquivo".to_string(),
+            (false, false, false) => format!("{total} files"),
+            (false, false, true) => format!("{total} arquivos"),
         };
         label(ui, count, 12.0, MUTED, false);
         ui.add_space(4.0);
@@ -917,7 +996,7 @@ impl App {
             ui.set_min_height(ui.available_height());
             if shown.is_empty() {
                 ui.add_space(60.0);
-                let text = if self.files.is_empty() { self.empty_text() } else { "Nothing found.".to_string() };
+                let text = if self.files.is_empty() { self.empty_text() } else { t("Nothing found.").to_string() };
                 ui.vertical_centered(|ui| label(ui, text, 14.0, MUTED, false));
                 return;
             }
@@ -951,9 +1030,52 @@ impl App {
                     Page::Files => self.files_page(ui, &mut actions),
                 }
             });
+        // files or folders dragged from Explorer onto the window
+        let (hovering, dropped) = ui.ctx().input(|i| {
+            (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>())
+        });
+        if hovering {
+            let rect = ui.ctx().content_rect();
+            let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
+            p.rect_filled(rect, 0, Color32::from_black_alpha(190));
+            p.rect_stroke(rect.shrink(18.0), 16, Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+            p.text(rect.center(), Align2::CENTER_CENTER, t("Drop to upload"), FontId::proportional(28.0), Color32::WHITE);
+        }
+        if !dropped.is_empty() {
+            if self.busy {
+                alert("Wait for the current transfer to finish first.", rfd::MessageLevel::Info);
+            } else {
+                self.start_upload(dropped);
+            }
+        }
         for a in actions {
             self.apply(a);
         }
+    }
+
+    fn toggle_lang(&mut self) {
+        set_pt(!pt());
+        let mut cfg = load_config();
+        cfg["lang"] = json!(if pt() { "pt" } else { "en" });
+        save_config(&cfg);
+        self.status.clear();
+    }
+
+    fn start_upload(&mut self, picked: Vec<PathBuf>) {
+        let (items, dirs) = expand(&picked);
+        if items.is_empty() {
+            alert("No files found there.", rfd::MessageLevel::Info);
+            return;
+        }
+        if self.delete_after
+            && !confirm(
+                "The files will be DELETED from this computer after the upload.\n\nThey will exist only on Telegram. If your account is lost or banned, they cannot be recovered.\n\nContinue?",
+            )
+        {
+            return;
+        }
+        self.busy = true;
+        self.send(Cmd::Upload { items, dirs, delete_after: self.delete_after });
     }
 
     fn apply(&mut self, a: Action) {
@@ -965,33 +1087,35 @@ impl App {
                 if self.busy {
                     return;
                 }
-                let Some(paths) = rfd::FileDialog::new().set_title("Choose the files to upload").pick_files() else {
-                    return;
-                };
-                if self.delete_after
-                    && !confirm(
-                        "The files will be DELETED from this computer after the upload.\n\n\
-                         They will exist only on Telegram. If your account is lost or banned, \
-                         they cannot be recovered.\n\nContinue?",
-                    )
-                {
+                if let Some(paths) = rfd::FileDialog::new().set_title(t("Choose the files to upload")).pick_files() {
+                    self.start_upload(paths);
+                }
+            }
+            Action::PickFolder => {
+                if self.busy {
                     return;
                 }
-                self.busy = true;
-                self.send(Cmd::Upload { paths, delete_after: self.delete_after });
+                if let Some(dir) = rfd::FileDialog::new().set_title(t("Choose the folder to upload")).pick_folder() {
+                    self.start_upload(vec![dir]);
+                }
             }
+            Action::Lang => self.toggle_lang(),
             Action::Download(f) => {
                 if self.busy {
                     return;
                 }
-                let Some(dest) = rfd::FileDialog::new().set_title("Save as").set_file_name(&f.name).save_file() else {
+                let Some(dest) = rfd::FileDialog::new().set_title(t("Save as")).set_file_name(f.name.rsplit('/').next().unwrap_or(&f.name)).save_file() else {
                     return;
                 };
                 self.busy = true;
                 self.send(Cmd::Download { entry: f, dest });
             }
             Action::Delete(f) => {
-                if !self.busy && confirm(&format!("Delete \"{}\" from the cloud?\nThis cannot be undone.", f.name)) {
+                if !self.busy && confirm(&if pt() {
+                    format!("Excluir \"{}\" da nuvem?\nIsso não pode ser desfeito.", f.name)
+                } else {
+                    format!("Delete \"{}\" from the cloud?\nThis cannot be undone.", f.name)
+                }) {
                     self.send(Cmd::Delete(f));
                 }
             }
@@ -1028,9 +1152,42 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title(APP_NAME)
             .with_icon(egui::IconData { rgba: include_bytes!("../icon64.rgba").to_vec(), width: 64, height: 64 })
-            .with_inner_size([1120.0, 740.0])
-            .with_min_inner_size([1040.0, 700.0]),
+            .with_inner_size([1180.0, 760.0])
+            .with_min_inner_size([1140.0, 700.0])
+            .with_drag_and_drop(true),
         ..Default::default()
     };
     eframe::run_native(APP_NAME, options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_are_expanded_with_their_path() {
+        let root = std::env::temp_dir().join(format!("nuvemtg_folder_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Trip/day1")).unwrap();
+        std::fs::write(root.join("Trip/a.txt"), b"a").unwrap();
+        std::fs::write(root.join("Trip/day1/b.jpg"), b"b").unwrap();
+        std::fs::write(root.join("loose.zip"), b"c").unwrap();
+        let (items, dirs) = expand(&[root.join("Trip"), root.join("loose.zip")]);
+        let names: Vec<&str> = items.iter().map(|i| i.1.as_str()).collect();
+        assert_eq!(names, ["Trip/a.txt", "Trip/day1/b.jpg", "loose.zip"]);
+        // deepest folder first, so each one is empty by the time it is removed
+        assert_eq!(dirs, [root.join("Trip/day1"), root.join("Trip")]);
+        assert_eq!(category("Trip/day1/b.jpg").0, "Images");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn every_fixed_text_has_portuguese() {
+        for (name, _, _) in CATEGORIES {
+            assert!(lang::lookup(name).is_some(), "{name}");
+        }
+        for s in SORTS.iter().chain([&ALL_TYPES, &"Dashboard", &"My files", &"+  Folder", &"Drop to upload"]) {
+            assert!(lang::lookup(s).is_some(), "{s}");
+        }
+    }
 }
